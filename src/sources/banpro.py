@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 from src.utils.time_utils import (
     nicaragua_today,
 )
@@ -19,6 +19,29 @@ BANPRO_URL = (
 BANPRO_PARAMS = {
     "json": '{"operacion":2}'
 }
+
+
+def parse_banpro_rate(columns: list[str]) -> tuple[Decimal, Decimal]:
+    if len(columns) < 2:
+        raise ValueError("Incomplete Banpro exchange rate")
+
+    buying = Decimal(columns[0])
+    selling = Decimal(columns[1])
+
+    validate_banpro_rate(buying, selling)
+
+    return buying, selling
+
+
+def validate_banpro_rate(buying: Decimal, selling: Decimal) -> None:
+    if (
+        not buying.is_finite()
+        or not selling.is_finite()
+        or buying <= 0
+        or selling <= 0
+        or selling < buying
+    ):
+        raise ValueError("Invalid Banpro exchange rate")
 
 
 def fetch_banpro_rates() -> list[ExchangeRate]:
@@ -72,7 +95,7 @@ def fetch_banpro_rates() -> list[ExchangeRate]:
             for column in row.find_all("td")
         ]
 
-        if len(columns) < 3:
+        if not columns:
             continue
 
         currency = columns[0].rstrip(":")
@@ -80,32 +103,50 @@ def fetch_banpro_rates() -> list[ExchangeRate]:
         if currency not in ("Dólar", "Euro"):
             continue
 
-        rates[currency] = {
-            "buying": Decimal(columns[1]),
-            "selling": Decimal(columns[2]),
-        }
+        rates[currency] = columns[1:]
 
     if "Dólar" not in rates:
         raise ValueError(
             "USD exchange rate not found in Banpro response"
         )
 
+    usd_buying, usd_selling = parse_banpro_rate(rates["Dólar"])
+
     fetched_at = datetime.now(timezone.utc)
+    rate_date = nicaragua_today()
 
     result = [
         ExchangeRate(
             bank="BANPRO",
             currency="USD",
             base_currency="NIO",
-            buying=rates["Dólar"]["buying"],
-            selling=rates["Dólar"]["selling"],
-            rate_date=nicaragua_today(),
+            buying=usd_buying,
+            selling=usd_selling,
+            rate_date=rate_date,
             fetched_at=fetched_at,
         )
     ]
 
-    # Por ahora NO agregamos EUR al modelo común.
-    # Banpro publica valores para Euro, pero todavía
-    # debemos confirmar contra qué moneda están expresados.
+    try:
+        eur_buying, eur_selling = parse_banpro_rate(rates.get("Euro", []))
+
+        # Banpro publica EUR/USD: convertir cada operación con su tasa USD/NIO.
+        buying = eur_buying * usd_buying
+        selling = eur_selling * usd_selling
+        validate_banpro_rate(buying, selling)
+
+        result.append(
+            ExchangeRate(
+                bank="BANPRO",
+                currency="EUR",
+                base_currency="NIO",
+                buying=buying,
+                selling=selling,
+                rate_date=rate_date,
+                fetched_at=fetched_at,
+            )
+        )
+    except (ValueError, DecimalException):
+        print("WARNING: BANPRO EUR omitted: missing, incomplete or invalid rates")
 
     return result
